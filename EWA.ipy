@@ -1,0 +1,226 @@
+import torch 
+import torch.nn as nn 
+import torch.optim as optim 
+from torch.utils.data import DataLoader , Dataset
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+import pandas as pd 
+import numpy as np 
+import matplotlib.pyplot as plt 
+
+import yfinance as yf
+
+from sklearn.preprocessing import StandardScaler , MinMaxScaler
+from sklearn.metrics import root_mean_squared_error , mean_absolute_error
+
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+device # GPU 
+
+data = yf.download(tickers='AAPL' , start='2020-01-01')
+
+
+data['EMW'] = data['Close'].ewm(span=2 , adjust=True).mean()
+
+plt.figure(figsize=(12, 8))
+data['EMW'].plot()
+plt.title("Exponential Moving Average (EMW)")
+plt.xlabel("Date")
+plt.ylabel("EMW Value")
+plt.grid(True)
+plt.savefig("emw_plot.png")   
+
+
+close_column = np.array(data['EMW'])
+
+y_sequences = [] 
+sequence_length = 30
+for i in range(len(data) - sequence_length + 1): 
+    y_sequences.append(close_column[i : i + sequence_length])
+
+
+n_sequences = len(y_sequences)
+train_length = int(0.8 * n_sequences)
+val_length = int(0.1 * n_sequences)
+test_length = n_sequences - train_length - val_length
+
+
+std = StandardScaler()
+
+data.iloc[:train_length, data.columns.get_loc("EMW")] = std.fit_transform(
+    data[["EMW"]].iloc[:train_length]
+)
+
+data.iloc[train_length : train_length + val_length, data.columns.get_loc("EMW")] = std.transform(
+    data[["EMW"]].iloc[train_length : train_length + val_length]
+)
+
+data.iloc[train_length + val_length :, data.columns.get_loc("EMW")] = std.transform(
+    data[["EMW"]].iloc[train_length + val_length :]
+)
+
+close_column = np.array(data['EMW']) 
+
+training_sequences = [] 
+sequence_length = 30
+for i in range(len(data) - sequence_length + 1): 
+    training_sequences.append(close_column[i : i + sequence_length])
+
+
+train_X  = torch.tensor(training_sequences)[0 : train_length , : -1].float()
+val_X = torch.tensor(training_sequences)[train_length : train_length + val_length , : -1].float()
+test_X = torch.tensor(training_sequences)[train_length + val_length : train_length + val_length + test_length , : -1].float()
+
+
+train_Y = torch.tensor(y_sequences , dtype=torch.float32)[0 : train_length , -1].float()
+val_Y = torch.tensor(y_sequences , dtype=torch.float32)[train_length : train_length + val_length , -1].float()
+test_Y = torch.tensor(y_sequences , dtype=torch.float32)[train_length + val_length : train_length + val_length + test_length , -1].float()
+
+class get_Dataset(Dataset):
+    def __init__(self , x , y):
+        self.x = x 
+        self.y = y 
+
+    def __len__(self):
+        return self.x.shape[0]
+
+    def __getitem__(self, index):
+        input = self.x[index]
+        target = self.y[index]
+        return input , target
+    
+dataset_train = get_Dataset(train_X , train_Y)
+dataset_val = get_Dataset(val_X , val_Y)
+dataset_test = get_Dataset(test_X , test_Y)
+
+loaders = {'train': DataLoader(dataset = dataset_train , batch_size = 64 , shuffle = False), 
+           'val' : DataLoader(dataset = dataset_val , batch_size = 64 , shuffle = False),
+           'test' : DataLoader(dataset = dataset_test , batch_size = 64 , shuffle = False)}
+
+
+class LSTM_model(nn.Module):
+    def __init__(self , input_layer , hidden_layer , n_layers , output_layer):
+        super(LSTM_model,self).__init__()
+        self.lstm = nn.LSTM(input_size = input_layer , hidden_size = hidden_layer , num_layers = n_layers , batch_first=True) 
+        self.fc = nn.Linear(in_features = hidden_layer , out_features = output_layer)
+        
+    def forward(self , input):
+        all_hidden_states , (final_hidden_state , final_cell_State) = self.lstm(input)
+        input_final_hidden_State = all_hidden_states[ : , -1 , : ]
+        out = self.fc(input_final_hidden_State) 
+        return out
+
+model = LSTM_model(input_layer = 1 , hidden_layer = 128 , n_layers = 1 , output_layer = 1) # more complexity ya ghally 
+model.to(device)
+criterion = nn.MSELoss()
+optimizer = optim.AdamW(params=model.parameters() , lr = 0.001)
+num_epochs = 700 
+sceduler = ReduceLROnPlateau(optimizer , mode='min' , factor=0.5 , patience=5)
+counter = 0
+best_rmse = np.inf
+
+training_loss = []
+validation_loss = []
+
+for epoch in range(num_epochs):
+    loss_sum = 0 
+    trues = []
+    preds = []
+    model.train()
+    for input , target in loaders['train']: # input of LSTMS is 3D
+        input , target = input.unsqueeze(-1).to(device) , target.to(device)
+        optimizer.zero_grad()
+        y_prediction = model(input)
+        loss = criterion(y_prediction.squeeze(-1), target)
+        loss_sum += loss.item()
+        loss.backward()
+        optimizer.step()
+        trues.append(target.detach().cpu())
+        preds.append(y_prediction.detach().cpu())
+
+    mae = mean_absolute_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))    
+    rmse = root_mean_squared_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))
+    training_loss.append(rmse)
+    print(f"Epoch Train : {epoch+1} || Loss Train : {loss_sum / len(loaders['train'])} || Rmse Train : {rmse}")
+    print(f"Epoch Train : {epoch+1} || Loss Train : {loss_sum / len(loaders['train'])} || MAE Train : {mae}")
+
+
+    model.eval()
+    with torch.no_grad():
+        loss_sum_val = 0 
+        trues_val = []
+        preds_val = []
+        for input , target in loaders['val']: # input of LSTMS is 3D (val)
+            input , target = input.unsqueeze(-1).to(device) , target.to(device)
+            y_prediction = model(input)
+            val_loss = criterion(y_prediction.squeeze(-1), target)
+            loss_sum_val += val_loss.item()
+            trues_val.append(target.detach().cpu())
+            preds_val.append(y_prediction.detach().cpu())
+        mae = mean_absolute_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))     
+        rmse_val = root_mean_squared_error(y_true = torch.cat(trues_val) , y_pred = torch.cat(preds_val))
+        if rmse_val < best_rmse : 
+            best_rmse = rmse_val
+            counter = 0 
+            torch.save(model.state_dict() , 'model_EMW_weights.pth')
+        else : 
+            counter += 1 
+            if counter == 20 : 
+                break         
+        sceduler.step(metrics = rmse_val)
+        validation_loss.append(rmse_val)
+        print(f"Epoch Val : {epoch+1} || Val_Loss : {loss_sum_val/len(loaders['val'])} || Val_Rmse : {rmse_val}")
+        print(f"Epoch Train : {epoch+1} || Loss Train : {loss_sum / len(loaders['train'])} || MAE Train : {mae}")
+
+        print(f"Best RMSE TILL NOW IS {best_rmse}")
+        print("*" * 90)
+        print("*" * 90)
+
+
+plt.figure(figsize=(12,8))
+plt.plot(range(len(training_loss)), training_loss, label='Train Loss', marker='o')
+plt.plot(range(len(validation_loss)), validation_loss, label='Validation Loss', marker='x')
+plt.xlabel('Epochs')
+plt.ylabel('Loss')
+plt.title('Train vs Validation Loss')
+plt.legend()
+plt.grid(True)
+plt.savefig("loss_curve.png")
+
+
+model_production = LSTM_model(input_layer = 1 , hidden_layer = 128 , n_layers = 1 , output_layer = 1)
+model_production.load_state_dict(torch.load('model_EMW_weights.pth' , weights_only = True))
+
+model_production.eval()
+model_production.to(device)
+with torch.no_grad():
+    trues = []
+    preds = []
+    for input , target in loaders['val']:
+        input , target = input.unsqueeze(-1).to(device) , target.to(device)
+        y_pred = model_production(input)
+        loss_test = criterion(y_pred.squeeze(dim=1) , target)
+        preds.append(y_pred.detach().cpu())
+        trues.append(target.detach().cpu())
+    mae = mean_absolute_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))    
+    rmse = root_mean_squared_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))
+    print(f"The Final validation RMSE result is : {rmse}")     
+    print(f"The Final validation MAE result is : {mae}")   
+
+
+model_production.eval()
+model_production.to(device)
+with torch.no_grad():
+    trues = []
+    preds = []
+    for input , target in loaders['test']:
+        input , target = input.unsqueeze(-1).to(device) , target.to(device)
+        y_pred = model_production(input)
+        loss_test = criterion(y_pred.squeeze(dim=1) , target)
+        preds.append(y_pred.detach().cpu())
+        trues.append(target.detach().cpu())
+        
+    rmse = root_mean_squared_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))
+    mae = mean_absolute_error(y_true = torch.cat(trues) , y_pred = torch.cat(preds))    
+    print(f"The Final Test RMSE result is : {rmse}")
+    print(f"The Final Test MAE result is : {mae}")
+
